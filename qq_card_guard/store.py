@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 
 from .config import GuardError, Later
-from .scheduling import action_schedule
+from .scheduling import COALESCE_SECONDS, action_schedule
 
 
 def key(account, gid, uid=""):
@@ -214,7 +214,7 @@ class Store:
                 subject["speech_at"] = occurred
                 subject["received_at"] = now
                 if evaluate_enabled:
-                    subject["eval_at"] = subject["eval_at"] or now + 1
+                    subject["eval_at"] = subject["eval_at"] or now + COALESCE_SECONDS
             if (
                 kind in ("message", "group_card")
                 and occurred >= subject["card_at"]
@@ -257,7 +257,10 @@ class Store:
                 ).fetchall():
                     case = json.loads(row[0])
                     # Notices can wake a slow tier, but cannot defeat a read-budget backoff.
-                    case["due"] = max(min(case["due"], now + 1), case.get("read_defer_until", 0))
+                    case["due"] = max(
+                        min(case["due"], now + COALESCE_SECONDS), case.get("read_defer_until", 0)
+                    )
+                    case["check_source"] = kind
                     self._save_case(case)
             return {"cache_invalidated": invalidated if had_cache else ""}
 
@@ -364,7 +367,7 @@ class Store:
         cases = [
             json.loads(r[0])
             for r in self.db.execute(
-                "SELECT data FROM cases WHERE due<=? AND phase IN ('notify','ban','watch','settle') ORDER BY CASE WHEN phase='settle' THEN 0 ELSE 1 END,due LIMIT ?",
+                "SELECT data FROM cases WHERE due<=? AND phase IN ('notify','ban','watch','settle') ORDER BY CASE WHEN phase='settle' THEN 0 ELSE 1 END,CASE WHEN phase='settle' THEN -rowid ELSE due END LIMIT ?",
                 (now, limit),
             )
         ]
@@ -376,6 +379,23 @@ class Store:
             )
         ]
         return cases, subjects
+
+    def next_due(self, running, allow_new):
+        """Ignore occupied member slots and work that cannot obtain a slot yet."""
+        placeholders = ",".join("?" for _ in running)
+        excluded = f" AND account||':'||gid||':'||uid NOT IN ({placeholders})" if running else ""
+        phases = "('notify','ban','watch','settle')" if allow_new else "('watch','settle')"
+        due = self.db.execute(
+            f"SELECT MIN(due) FROM cases WHERE phase IN {phases}{excluded}", tuple(running)
+        ).fetchone()[0]
+        evaluation = (
+            self.db.execute(
+                f"SELECT MIN(eval_at) FROM subjects WHERE eval_at>0{excluded}", tuple(running)
+            ).fetchone()[0]
+            if allow_new
+            else None
+        )
+        return min((x for x in (due, evaluation) if x is not None), default=None)
 
     def case(self, cid):
         row = self.db.execute("SELECT data FROM cases WHERE id=?", (cid,)).fetchone()

@@ -67,12 +67,14 @@ class Adapter:
         if self.lock_owner is task:
             yield
             return
-        async with self.lock:
-            self.lock_owner = task
-            try:
-                yield
-            finally:
-                self.lock_owner = None
+        with api_timing("adapter_lock_wait"):
+            await self.lock.acquire()
+        self.lock_owner = task
+        try:
+            yield
+        finally:
+            self.lock_owner = None
+            self.lock.release()
 
     async def call(self, action, *, priority=0, before_send=None, **params):
         async with self.preparation():

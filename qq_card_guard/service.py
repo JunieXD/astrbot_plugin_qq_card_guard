@@ -10,7 +10,7 @@ from dataclasses import replace
 
 from .config import CommandPermissionError, GuardError, Later, Policy, Stage, fingerprint
 from .rules import judge, number
-from .scheduling import action_schedule, cache_check
+from .scheduling import action_schedule, cache_check, settlement_order
 from .store import key
 
 
@@ -440,7 +440,7 @@ class Service:
             )
         await self.store.call("evaluated", a, g, u, subject["speech_at"], subject["version"])
 
-    async def settle_member(self, a, g, u, reason, *, state="compliant"):
+    async def settle_member(self, a, g, u, reason, *, state="compliant", source="message"):
         detected = self.clock()
         for case in await self.store.call("member_cases", a, g, u):
             if case["phase"] in ("closed", "settle", "review"):
@@ -454,6 +454,7 @@ class Service:
                     "reason": reason,
                     "settlement_detected_at": case.get("settlement_detected_at") or detected,
                     "settlement_state": state,
+                    "settlement_source": source,
                     **action_schedule(
                         "settle", self.clock(), random.uniform(*self.settings().pace.interval(action))
                     ),
@@ -468,6 +469,7 @@ class Service:
                 state=state,
                 reason=reason,
                 detected_at=planned["settlement_detected_at"],
+                source=source,
                 due=planned["due"],
                 write_not_before=planned["settle_not_before"],
             )
@@ -527,7 +529,28 @@ class Service:
                     else 0,
                 )
                 if kind == "case":
-                    await Executor(self).process(await self.store.call("case", item["id"]), adapter)
+                    executor = Executor(self)
+                    initial_phase = item["phase"]
+                    for step in range(4):
+                        await executor.process(await self.store.call("case", item["id"]), adapter)
+                        if initial_phase != "settle" or step == 3:
+                            break
+                        completed = await self.store.call("case", item["id"])
+                        if not (
+                            completed["recall_state"] == "recalled" or completed["mute_state"] == "released"
+                        ):
+                            break
+                        pending = [
+                            c
+                            for c in await self.store.call("member_cases", a, g, u)
+                            if c["phase"] == "settle" and c["due"] <= self.clock()
+                        ]
+                        if not pending:
+                            break
+                        item = min(pending, key=lambda c: settlement_order(c, self.clock()))
+                        adapter = await self.router.resolve(
+                            self.policy(item), expected=(item["platform"], a), priority=2
+                        )
                     if item["phase"] == "watch":
                         subject = await self.store.call("subject", a, g, u)
                         if subject["eval_at"] and subject["eval_at"] <= self.clock():
@@ -614,6 +637,11 @@ class Service:
                 "读取额度调整后重新调度", resumed=adjusted, limit=self.settings().pace.reads_per_hour
             )
         cases, subjects = await self.store.call("due", self.clock())
+        settlements = sorted(
+            (c for c in cases if c["phase"] == "settle"),
+            key=lambda c: settlement_order(c, self.clock()),
+        )
+        cases = settlements + [c for c in cases if c["phase"] != "settle"]
         for kind, item in [("case", c) for c in cases] + [("subject", s) for s in subjects]:
             k = key(item["account"], item["gid"], item["uid"])
             if k in self.running:
@@ -632,6 +660,7 @@ class Service:
         last_error = ""
         while not self.stopped:
             self.wake.clear()
+            timeout = 1
             try:
                 await self.tick()
                 if self.clock() >= checkpoint:
@@ -639,6 +668,10 @@ class Service:
                     await self.store.call("maintain", self.clock())
                     self.journal.maintain()
                     checkpoint = self.clock() + 60
+                if len(self.running) < 4:
+                    deadline = await self.store.call("next_due", tuple(self.running), len(self.running) < 2)
+                    if deadline is not None:
+                        timeout = min(1, max(0.01, deadline - self.clock()))
             except GuardError as exc:
                 if str(exc) != last_error:
                     self.journal.record("调度暂停", exception=exc)
@@ -647,6 +680,6 @@ class Service:
                 self.failure = "调度异常，已停止自动操作，请查看日志后重载。"
                 self.journal.record("调度异常", exception=exc)
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=1)
+                await asyncio.wait_for(self.wake.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 pass

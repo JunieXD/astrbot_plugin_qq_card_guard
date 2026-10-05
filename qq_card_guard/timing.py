@@ -57,6 +57,9 @@ class ActionTiming:
             user=case["uid"],
             case=case["id"],
             phase=phase,
+            trigger_source="message"
+            if phase in ("notify", "ban")
+            else case.get("settlement_source", "unknown"),
             attempt=secrets.token_hex(6),
             write_not_before=case.get(phase + "_not_before"),
             configured_delay_ms=case[phase + "_delay_seconds"] * 1000

@@ -13,11 +13,12 @@ from .qq_card_guard.commands import Commands
 from .qq_card_guard.config import CommandPermissionError, GuardError, parse_settings
 from .qq_card_guard.platform import LOCAL_READS, Router
 from .qq_card_guard.resources import InstanceLock, Journal, exception_detail
+from .qq_card_guard.scheduling import COALESCE_SECONDS
 from .qq_card_guard.service import Service
 from .qq_card_guard.store import Store
 
 
-@register("astrbot_plugin_qq_card_guard", "JunieXD", "按群名片规则提醒，支持阶梯禁言和改名后恢复", "0.2.5")
+@register("astrbot_plugin_qq_card_guard", "JunieXD", "按群名片规则提醒，支持阶梯禁言和改名后恢复", "0.2.6")
 class QQCardGuard(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context=context, config=config)
@@ -56,6 +57,7 @@ class QQCardGuard(Star):
                 },
                 local_status_reads=sorted(LOCAL_READS),
                 reads_per_hour=settings.pace.reads_per_hour,
+                event_coalesce_seconds=COALESCE_SECONDS,
             )
             self.journal.record(
                 "缓存与补查配置",
@@ -73,7 +75,7 @@ class QQCardGuard(Star):
                 ],
             )
             logger.info(
-                "QQ 群名片规范 v0.2.5 已加载；发言检查：%s；有效群：%s；查询上限：%s/小时；"
+                "QQ 群名片规范 v0.2.6 已加载；发言检查：%s；有效群：%s；查询上限：%s/小时；"
                 "写操作间隔：%s～%s秒；读取间隔：%s～%s秒。",
                 "开启" if settings.enabled else "关闭",
                 len(settings.groups),

@@ -127,6 +127,7 @@
 | `duration_ms` | 本次执行尝试总耗时；不含开始执行前的定时等待 |
 | `stages_ms` | 各阶段耗时，合计约等于总耗时；`other` 包括分支处理及未单列的存储/日志开销 |
 | `details_ms.read_wait` | 核验中主动等待下一次读取的总耗时，已包含在各阶段中 |
+| `details_ms.adapter_lock_wait` | 适配器内部等待串行读取锁的时间，已包含在对应阶段；在线查询本身很快时也可能等待其他成员的读取 |
 | `details_ms.api:接口名` | 实际接口调用耗时，已包含在各阶段中，不要再与阶段耗时相加 |
 | `scheduled_for` / `scheduler_lag_ms` | 本次计划执行时间，以及任务开始时比计划晚了多久 |
 | `configured_delay_ms` | 本次操作抽取的等待时间；恢复阶段指本次解禁或撤回的等待；旧事项可能为 `null` |
@@ -136,9 +137,15 @@
 | `reminder_reference` | 新事项为 `completed`（提醒接口完成），旧事项可能为 `submitted`（提醒开始提交） |
 | `flow_at` | QQ触发发言、插件收到事件、各操作成功和首次确认本轮合规/豁免/离群的持久化时间点，单位为Unix秒；缺少的历史时间不补猜 |
 | `flow_ms` | 从发言/收到事件到提醒、发言到禁言、提醒到禁言、确认合规到解禁/撤回、解禁到撤回的总耗时；仅由已确认时间点计算 |
+| `trigger_source` | 本轮操作来源：`message` 发言、`group_card` 名片通知、`poll` 后台补查、`pre_write` 提交前发现合规；历史记录缺失时为 `unknown`，其他通知保留事件类型 |
+| `cleanup_reused` / `cleanup_from_case` | 撤回旧提醒时是否复用同批较新事项的短期核验，以及来源事项ID；未复用时省略 |
 
 阶段名包括：`gate`（冷却/暂停检查）、`queue_wait`（共享队列等待，不含在线检查）、`online`（在线检查）、`identity_preview`（提前身份检查）、`remaining_delay`（提前检查后尚需等待的时间）、`timer_correction`（定时器提前醒来的一次小幅补等）、`account_lock` / `read_lock`（锁等待）、`identity`（提交前身份）、`bot_permission`（机器人权限）、`group_state`（群状态）、`member_checks`（成员双次核验）、`mute_ownership`（禁言归属）、`message_lookup`（原提醒定位）、`submit`（提交操作）、`persistence`（提交记录保存）。按实际经过的阶段记录，暂缓、取消和失败也保留已发生的耗时。
 
 `flow_ms` 中的 `delivery` 是QQ事件时间到插件收到事件的差；`speech_to_notify` / `received_to_notify` 分别从发言和收到事件计时；`speech_to_ban` / `notify_to_ban` 是到禁言成功的总耗时；`detection_to_unmute` / `detection_to_recall` 从 `settlement_detected_at` 计时；`unmute_to_recall` 为解禁成功到撤回成功。QQ事件通常只有秒精度，插件首次确认合规也不代表用户实际改名时刻。时钟回退产生的负值不报告为有效耗时；旧事项缺少时间点时省略对应字段。合规后再次改坏会结束本轮恢复计时，下一次确认合规重新计时。
 
 平台接口日志的 `read_scope` 区分 `local`（NapCat本地登录/在线状态）、`qq`（保留读取间隔的资料接口）和 `write`。本地查询仍占查询额度，不能通过连续查询绕过预算。「跳过解禁」记录代码及中文原因：`expired` 已到期、`none` 未禁言、`external` 其他管理操作、`manual` 归属无法确认、`disabled` 配置未开启；它不表示发送过解禁请求。
+
+「禁言归属核验」中的 `expected_mute_until` 是本插件预计禁言到期时间，`reported_mute_until` 为最后核验得到的实际状态，`checked_at` 为归属判断时间，`detected_at` 为本轮首次确认合规的时间。禁言可能在准备期间到期，不能仅凭跳过解禁日志推断用户改名时已经到期。
+
+收尾复用仅存在于同一成员、同一批最多4步的恢复处理。首次撤回仍核验权限和成员两次；成功后10秒内，规则、连接、成员入群身份和事件版本未变时，后续旧提醒可省去这部分重复读取。每条提醒都独立定位、确认消息归属并在提交前检查时效，不复用解禁准备，不执行新处罚；临时豁免到期、资料变化或超过有效期则重新检查。日志中的「收尾核验复用失效」会给出具体原因。

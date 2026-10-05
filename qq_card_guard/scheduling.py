@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 PREPARE_AHEAD_SECONDS = 2
+COALESCE_SECONDS = 0.4
+
+
+def settlement_order(case, now):
+    """Release a live owned mute first, then remove the newest reminder."""
+    urgent = case["mute_state"] in ("owned", "unverified") and case["mute_until"] > now
+    return (not urgent, -case["created"], -case["sent_at"], case["id"])
 
 
 def action_schedule(phase, now, delay):

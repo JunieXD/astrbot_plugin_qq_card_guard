@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import random
 from contextlib import nullcontext
+from dataclasses import dataclass
 
 from .config import GuardError, Later
-from .rules import message_fingerprint
+from .rules import judge, message_fingerprint
 from .scheduling import PREPARE_AHEAD_SECONDS, action_schedule, followup_window
 from .store import key
 from .timing import ActionTiming, flow_timing
 
 TIMER_RESIDUAL_SECONDS = 0.05
+RECALL_REUSE_SECONDS = 10
 UNMUTE_SKIP_REASONS = {
     "disabled": "配置未开启合规后解禁",
     "none": "本事项没有执行禁言",
@@ -22,11 +24,28 @@ UNMUTE_SKIP_REASONS = {
 }
 
 
+@dataclass(frozen=True)
+class RecallPreparation:
+    case_id: str
+    member_key: tuple
+    adapter: object
+    stamp: str
+    versions: tuple
+    revision: str
+    prepared_at: float
+    expires: float
+    subject_version: int
+    member: object
+
+
 class Executor:
     def __init__(self, service):
         self.s = service
         self.db = service.store
         self.now = service.clock
+        # Scoped to one bounded member cleanup job; never persisted or shared
+        # with new punishments, unmute, or a later scheduler job.
+        self.recall_preparation = None
 
     def delay(self, action):
         return random.uniform(*self.s.settings().pace.interval(action))
@@ -39,7 +58,7 @@ class Executor:
         planned = {**case, **changes}
         stage, low, high = followup_window(planned, self.s.settings().pace, self.now())
         due = self.now() + random.uniform(low, high)
-        result = await self.patch(case, due=due, polls=count, **changes)
+        result = await self.patch(case, due=due, polls=count, check_source="poll", **changes)
         self.s.journal.record(
             "安排补查",
             account=case["account"],
@@ -100,7 +119,7 @@ class Executor:
         return (
             bool(waits)
             and set(waits) <= {"operation_gap", "action_delay"}
-            and 0 < exc.until - self.now() <= PREPARE_AHEAD_SECONDS
+            and -TIMER_RESIDUAL_SECONDS <= exc.until - self.now() <= PREPARE_AHEAD_SECONDS
         )
 
     async def prepare_action(self, case, adapter, timing, online):
@@ -157,9 +176,9 @@ class Executor:
                     and residual <= TIMER_RESIDUAL_SECONDS
                 ):
                     raise
-        self.s.journal.record("定时器提前唤醒", residual_ms=round(residual * 1000, 2))
+        self.s.journal.record("定时器提前唤醒", residual_ms=round(max(0, residual) * 1000, 2))
         with timing.stage("timer_correction"):
-            await self.s.sleep(residual + 0.01)
+            await self.s.sleep(max(0, residual) + 0.01)
         with timing.stage("gate"):
             await self.gate(case, adapter, new)
 
@@ -258,13 +277,19 @@ class Executor:
                 reason="成员已离群或重新入群，只核对旧提醒",
                 settlement_detected_at=case.get("settlement_detected_at") or self.now(),
                 settlement_state="departed",
+                settlement_source=case.get("check_source", "poll"),
                 **action_schedule("settle", self.now(), self.delay("recall")),
             )
             return
         if verdict.state in ("compliant", "exempt"):
             await self.patch(case, mute_state=state)
             await self.s.settle_member(
-                case["account"], case["gid"], case["uid"], verdict.reason, state=verdict.state
+                case["account"],
+                case["gid"],
+                case["uid"],
+                verdict.reason,
+                state=verdict.state,
+                source=case.get("check_source", "poll"),
             )
         else:
             await self.poll(case, mute_state=state, reason=verdict.reason)
@@ -272,6 +297,59 @@ class Executor:
     async def bot_permission(self, case, adapter, priority=2):
         if not await self.s.manager(adapter, case["gid"], adapter.account, priority):
             raise Later("机器人当前没有可确认的群管理权限。", self.now() + 300)
+
+    async def recall_facts(self, case, adapter, policy, timing):
+        cached = self.recall_preparation
+        if cached is None:
+            return None
+        subject = await self.db.call("subject", case["account"], case["gid"], case["uid"])
+        identity = (case["account"], case["gid"], case["uid"], case["epoch"], case["joined"])
+        reason = ""
+        if case["mute_state"] in ("owned", "unverified") and (
+            case["mute_until"] > self.now()
+            or cached.member.muted_until is None
+            or cached.member.muted_until > self.now()
+        ):
+            reason = "禁言需要重新核验归属"
+        elif cached.adapter is not adapter or cached.stamp != adapter.stamp():
+            reason = "接入或连接变化"
+        elif cached.revision != policy.revision:
+            reason = "群规则变化"
+        elif (
+            cached.member_key != identity
+            or subject["epoch"] != case["epoch"]
+            or subject["joined"] != case["joined"]
+        ):
+            reason = "成员入群身份变化"
+        elif self.versions(case) != cached.versions or subject["version"] != cached.subject_version:
+            reason = "成员、权限或群状态变化"
+        elif not cached.prepared_at <= self.now() < cached.expires:
+            reason = "核验结果过期或时间回退"
+        elif (
+            not subject["present"]
+            or subject["waiting_join"]
+            or subject.get("card_unconfirmed")
+            or subject["verified_card"] != cached.member.card
+        ):
+            reason = "成员状态尚未确认"
+        manual = await self.db.call("exempt", case["account"], case["gid"], case["uid"], self.now())
+        verdict = judge(policy, cached.member, case["account"], manual)
+        if not reason and verdict.state not in ("compliant", "exempt"):
+            reason = "当前豁免或规则不再允许恢复"
+        if reason:
+            self.recall_preparation = None
+            self.s.journal.record(
+                "收尾核验复用失效", case=case["id"], previous_case=cached.case_id, reason=reason
+            )
+            return None
+        timing.fields.update(cleanup_reused=True, cleanup_from_case=cached.case_id)
+        self.s.journal.record(
+            "收尾核验复用",
+            case=case["id"],
+            previous_case=cached.case_id,
+            age_seconds=round(self.now() - cached.prepared_at, 3),
+        )
+        return cached, cached.member, subject, verdict
 
     async def write(self, case, adapter, phase):
         with ActionTiming(self.s, case, phase).trace() as timing:
@@ -412,15 +490,22 @@ class Executor:
         with timing.stage("identity"):
             if await adapter.identity(max_age=10, priority=0 if new else 2) != case["account"]:
                 raise GuardError("提交前机器人身份改变，请重新核对账号绑定。")
-        with timing.stage("bot_permission"):
-            await self.bot_permission(case, adapter, 0 if new else 2)
+        with timing.stage("cleanup_reuse"):
+            reused = await self.recall_facts(case, adapter, policy, timing) if phase == "settle" else None
+        if reused:
+            facts, member, subject, verdict = reused
+            prepared_at = facts.prepared_at
+        else:
+            with timing.stage("bot_permission"):
+                await self.bot_permission(case, adapter, 0 if new else 2)
         with timing.stage("group_state"):
             if new and await adapter.all_muted(case["gid"]):
                 raise Later("全员禁言期间暂停新增处理。", self.now() + 300)
-        with timing.stage("member_checks"):
-            member, subject, verdict = await self.inspect_case(
-                case, adapter, stable=True, priority=0 if new else 2
-            )
+        if not reused:
+            with timing.stage("member_checks"):
+                member, subject, verdict = await self.inspect_case(
+                    case, adapter, stable=True, priority=0 if new else 2
+                )
         if new and (member is None or verdict.state in ("compliant", "exempt")):
             await self.patch(
                 case,
@@ -428,6 +513,7 @@ class Executor:
                 reason="等待期间成员已合规、豁免或离群",
                 settlement_detected_at=case.get("settlement_detected_at") or self.now(),
                 settlement_state=verdict.state if verdict else "departed",
+                settlement_source="pre_write",
                 **action_schedule("settle", self.now(), self.delay("recall")),
             )
             return
@@ -459,6 +545,15 @@ class Executor:
             with timing.stage("mute_ownership"):
                 mute_state = await self.ownership(case, member, subject)
             case = await self.patch(case, mute_state=mute_state)
+            self.s.journal.record(
+                "禁言归属核验",
+                case=case["id"],
+                state=mute_state,
+                expected_mute_until=case["mute_until"],
+                reported_mute_until=member.muted_until if member else None,
+                checked_at=self.now(),
+                detected_at=case.get("settlement_detected_at"),
+            )
             if mute_state in ("owned", "unverified") and policy.unmute_on_compliance:
                 if mute_state != "owned":
                     # Allow late notices briefly; never infer ownership from the expiry alone.
@@ -500,6 +595,21 @@ class Executor:
                     return
         else:
             kind = phase
+        recall_facts = None
+        if kind == "recall" and member and verdict.state in ("compliant", "exempt"):
+            exemption_until = await self.db.call("exemption_until", case["account"], case["gid"], case["uid"])
+            recall_facts = RecallPreparation(
+                case["id"],
+                (case["account"], case["gid"], case["uid"], case["epoch"], case["joined"]),
+                adapter,
+                stamp,
+                versions,
+                policy.revision,
+                prepared_at,
+                min(prepared_at + RECALL_REUSE_SECONDS, exemption_until or float("inf")),
+                subject["version"],
+                member,
+            )
         if await self.db.call("has_operation", case["id"], kind):
             # Normally only reachable after interrupted shutdown or a stale scheduler snapshot.
             await self.uncertain(case, kind, "已存在提交记录，不能重复执行")
@@ -528,6 +638,8 @@ class Executor:
                     code="stale_preparation",
                     age_seconds=round(self.now() - prepared_at, 3),
                 )
+            if reused and not reused[0].prepared_at <= self.now() < reused[0].expires:
+                raise Later("复用的收尾核验已过期，重新核验。", self.now() + 1, code="stale_preparation")
             try:
                 current = self.s.settings().group(case["gid"]) if new else self.s.policy(case)
             except GuardError as exc:
@@ -635,6 +747,7 @@ class Executor:
                 )
                 timing.case = finished
             timing.outcome = "confirmed"
+            self.recall_preparation = recall_facts if kind == "recall" else None
             self.s.journal.record(
                 "操作完成",
                 case=case["id"],
@@ -645,6 +758,7 @@ class Executor:
                 **flow_timing(finished),
             )
         except BaseException as exc:
+            self.recall_preparation = None
             if not sent:
                 await self.db.call("cancel_unsent", oid, self.now())
                 raise
