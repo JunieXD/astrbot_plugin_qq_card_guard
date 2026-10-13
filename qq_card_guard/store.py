@@ -89,6 +89,8 @@ class Store:
             CREATE INDEX IF NOT EXISTS ops_quota ON operations(account,kind,at);
             CREATE TABLE IF NOT EXISTS reads (account TEXT, at REAL);
             CREATE INDEX IF NOT EXISTS reads_budget ON reads(account,at);
+            CREATE TABLE IF NOT EXISTS local_reads (account TEXT, at REAL);
+            CREATE INDEX IF NOT EXISTS local_reads_window ON local_reads(account,at);
             CREATE TABLE IF NOT EXISTS exemptions (key TEXT PRIMARY KEY, until REAL, actor TEXT);
             CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, at REAL);
             CREATE INDEX IF NOT EXISTS events_time ON events(at);
@@ -612,6 +614,12 @@ class Store:
             self.db.execute("DELETE FROM operations WHERE id=? AND status='submitted'", (oid,))
             self._audit(now, "发送前取消", {"operation": oid})
 
+    def record_local_read(self, account, now):
+        """Track local NapCat probes without consuming the QQ read allowance."""
+        with self.db:
+            self.db.execute("DELETE FROM local_reads WHERE at<?", (now - 3600,))
+            self.db.execute("INSERT INTO local_reads VALUES(?,?)", (account, now))
+
     def reserve_read(self, account, now, limit, priority):
         with self.db:
             self.db.execute("DELETE FROM reads WHERE at<?", (now - 3600,))
@@ -636,6 +644,9 @@ class Store:
         threshold = int(limit * 0.65)
         return {
             "used": len(rows),
+            "local_used": self.db.execute(
+                "SELECT count(*) FROM local_reads WHERE account=? AND at>=?", (account, now - 3600)
+            ).fetchone()[0],
             "limit": limit,
             "ordinary": threshold,
             "resume_at": rows[len(rows) - threshold][0] + 3601 if len(rows) >= threshold else 0,
@@ -672,8 +683,8 @@ class Store:
         ).fetchone()[0]
 
     def maintain(self, now=None):
+        now = time.time() if now is None else now
         with self.db:
-            self.db.execute(
-                "DELETE FROM events WHERE at<?", ((time.time() if now is None else now) - 172800,)
-            )
+            self.db.execute("DELETE FROM events WHERE at<?", (now - 172800,))
+            self.db.execute("DELETE FROM local_reads WHERE at<?", (now - 3600,))
         self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")

@@ -81,14 +81,15 @@ class Adapter:
             try:
                 self.stamp()
                 quota_key = self.account or (self.token[0][0] if self.token else self.pid)
-                if action not in WRITES:
+                if action in LOCAL_READS:
+                    await self.store.call("record_local_read", quota_key, self.clock())
+                elif action not in WRITES:
                     await self.store.call(
                         "reserve_read", quota_key, self.clock(), self.pace().reads_per_hour, priority
                     )
-                    if action not in LOCAL_READS:
-                        with api_timing("read_wait"):
-                            await self.sleep(max(0, self.next_read - self.clock()))
-                        self.next_read = self.clock() + random.uniform(*self.pace().interval("read"))
+                    with api_timing("read_wait"):
+                        await self.sleep(max(0, self.next_read - self.clock()))
+                    self.next_read = self.clock() + random.uniform(*self.pace().interval("read"))
 
                 async def invoke():
                     self.stamp()

@@ -75,7 +75,9 @@ async def test_unmute_comes_before_latest_recall_and_does_not_reuse_unmute_facts
         current["message_id"],
         old["message_id"],
     ]
-    assert len(env.adapter.reads) - before == 6  # fresh unmute, fresh first recall
+    # The target is read twice again after unmute; only the bot's permission is reused.
+    assert len(env.adapter.reads) - before == 5
+    assert sum(uid == U for _, uid, _ in env.adapter.reads[before:]) == 4
     traces = [r for r in env.journal.records if r["kind"] == "操作耗时" and r["phase"] == "settle"]
     assert [r.get("cleanup_reused", False) for r in traces] == [False, False, True]
     assert all(r["trigger_source"] == "group_card" for r in traces)

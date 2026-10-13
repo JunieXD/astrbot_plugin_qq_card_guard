@@ -294,8 +294,8 @@ class Executor:
         else:
             await self.poll(case, mute_state=state, reason=verdict.reason)
 
-    async def bot_permission(self, case, adapter, priority=2):
-        if not await self.s.manager(adapter, case["gid"], adapter.account, priority):
+    async def bot_permission(self, case, adapter, priority=2, *, reuse=False):
+        if not await self.s.manager(adapter, case["gid"], adapter.account, priority, reuse=reuse):
             raise Later("机器人当前没有可确认的群管理权限。", self.now() + 300)
 
     async def recall_facts(self, case, adapter, policy, timing):
@@ -497,7 +497,7 @@ class Executor:
             prepared_at = facts.prepared_at
         else:
             with timing.stage("bot_permission"):
-                await self.bot_permission(case, adapter, 0 if new else 2)
+                await self.bot_permission(case, adapter, 0 if new else 2, reuse=not new)
         with timing.stage("group_state"):
             if new and await adapter.all_muted(case["gid"]):
                 raise Later("全员禁言期间暂停新增处理。", self.now() + 300)

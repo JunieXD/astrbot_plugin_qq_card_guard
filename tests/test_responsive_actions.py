@@ -22,7 +22,7 @@ def deterministic_delays(monkeypatch):
     monkeypatch.setattr("qq_card_guard.platform.random.uniform", lambda low, high: (low + high) / 2)
 
 
-async def test_local_status_is_budgeted_but_does_not_wait_or_advance_qq_read_deadline(env):
+async def test_local_status_is_counted_separately_and_does_not_advance_qq_read_deadline(env):
     bot, start = Bot(), env.clock()
     api = adapter(env, bot)
     api.journal = Journal(env.path)
@@ -39,7 +39,8 @@ async def test_local_status_is_budgeted_but_does_not_wait_or_advance_qq_read_dea
         api.journal.close()
     assert env.clock() == start + 1.5
     status = await env.store.call("read_status", A, env.clock(), 600)
-    assert status["used"] == 5
+    assert status["used"] == 2
+    assert status["local_used"] == 3
     spans = [
         json.loads(line)
         for line in (env.path / "logs/guard.log").read_text(encoding="utf-8").splitlines()
@@ -48,15 +49,19 @@ async def test_local_status_is_budgeted_but_does_not_wait_or_advance_qq_read_dea
     assert [r["read_scope"] for r in spans] == ["local", "qq", "local", "local", "qq"]
 
 
-async def test_local_query_cannot_bypass_budget(env):
+async def test_local_query_does_not_bypass_the_budget_for_qq_queries(env):
     env.box.settings = replace(env.box.settings, pace=replace(env.box.settings.pace, reads_per_hour=60))
     bot, api = Bot(), None
     api = adapter(env, bot)
     for _ in range(39):
-        await api.call("get_status")
+        await api.call("get_group_member_info")
+    await api.call("get_status")
+    await api.identity()
     with pytest.raises(Later) as caught:
-        await api.call("get_login_info")
-    assert caught.value.code == "read_budget" and len(bot.calls) == 39
+        await api.call("get_group_member_info")
+    assert caught.value.code == "read_budget" and len(bot.calls) == 41
+    status = await env.store.call("read_status", A, env.clock(), 60)
+    assert (status["used"], status["local_used"]) == (39, 2)
 
 
 async def test_local_status_waits_for_read_lock_and_cancellation_releases_it(env):

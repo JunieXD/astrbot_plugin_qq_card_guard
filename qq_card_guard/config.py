@@ -312,7 +312,7 @@ def parse_settings(raw):
         "group_hourly_reminders": (1, 100),
         "account_hourly_reminders": (1, 300),
         "account_daily_mutes": (1, 100),
-        "reads_per_hour": (60, 1200),
+        "reads_per_hour": (60, 3600),
         "max_pending": (1, 100),
     }
     values = {}

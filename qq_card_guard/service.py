@@ -348,8 +348,31 @@ class Service:
             raise CommandPermissionError("只有该群当前的群主或管理员可以使用此命令。")
         return adapter
 
-    async def manager(self, adapter, gid, uid, priority=2):
+    async def manager(self, adapter, gid, uid, priority=2, *, reuse=False):
+        # Only reuse the bot's own positive permission within one cleanup job.
+        # New punishments, command authorization and later jobs always read anew.
         version = self.version(adapter.account, gid, uid)
+        stamp, started = adapter.stamp(), self.clock()
+        group_version = self.version(adapter.account, gid, "0")
+        memo = self.inspections.get() if uid == adapter.account else None
+        memo_key = ("bot_permission", adapter.account, gid, stamp, version, group_version)
+        if reuse and memo is not None and memo_key in memo:
+            at, joined = memo[memo_key]
+            hint = await self.store.call("subject", adapter.account, gid, uid)
+            if (
+                0 <= self.clock() - at < 10
+                and hint["present"]
+                and not hint["waiting_join"]
+                and hint["joined"] == joined
+                and hint["role_hint"] != "member"
+                and adapter.stamp() == stamp
+                and self.version(adapter.account, gid, uid) == version
+                and self.version(adapter.account, gid, "0") == group_version
+            ):
+                self.journal.record(
+                    "核验结果复用", api="bot_permission", age_seconds=round(self.clock() - at, 3)
+                )
+                return True
         first = await adapter.member(gid, uid, priority)
         hint = await self.store.call("subject", adapter.account, gid, uid)
         negative = hint["role_hint"] == "member"
@@ -363,7 +386,14 @@ class Service:
         ):
             return False
         await self.store.call("verified", adapter.account, gid, second, self.clock())
-        return version == self.version(adapter.account, gid, uid)
+        valid = (
+            version == self.version(adapter.account, gid, uid)
+            and group_version == self.version(adapter.account, gid, "0")
+            and adapter.stamp() == stamp
+        )
+        if valid and memo is not None:
+            memo[memo_key] = (started, second.joined)
+        return valid
 
     async def evaluate(self, subject, adapter):
         self.healthy()
