@@ -29,6 +29,8 @@ class ApiFailure(GuardError):
             if isinstance(result.get(field), str)
         }
         self.code = "api_business_failure"
+        # NapCat answers "Timeout: ..." once QQ stops responding; other failures concern one target.
+        self.timed_out = self.response.get("message", "").startswith("Timeout")
         if action == "get_msg" and any(
             isinstance(result.get(field), str) and result[field].strip() == "消息不存在"
             for field in ("message", "wording")

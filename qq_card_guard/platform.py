@@ -18,6 +18,12 @@ WRITES = {"send_group_msg", "set_group_ban", "delete_msg"}
 # NapCat implements these two handlers using core.selfInfo only. Keep this list
 # narrow: a fast response does not prove that a group/member query is local.
 LOCAL_READS = frozenset({"get_login_info", "get_status"})
+# After this many QQ reads time out with no successful read in between, every case waits
+# behind one shared pause instead of each retrying on its own; the pause grows while reads
+# keep timing out. A definite answer such as a missing member neither counts nor resets:
+# NapCat can report a member missing when its own member lookup timed out.
+READ_FAILURE_LIMIT = 3
+READ_PAUSES = (300, 600, 1200)
 
 
 class Adapter:
@@ -34,6 +40,8 @@ class Adapter:
         self.recovery_until = 0
         self.next_read = 0
         self.identity_at = 0
+        self.read_failures = 0
+        self.reads_paused_until = 0
 
     def clients(self):
         raw = getattr(self.bot, "_wsr_api_clients", None)
@@ -76,14 +84,34 @@ class Adapter:
             self.lock_owner = None
             self.lock.release()
 
+    def read_failed(self):
+        self.read_failures += 1
+        if self.read_failures >= READ_FAILURE_LIMIT:
+            pause = READ_PAUSES[min(self.read_failures - READ_FAILURE_LIMIT, len(READ_PAUSES) - 1)]
+            self.reads_paused_until = self.clock() + pause
+            self.journal.record(
+                "QQ读取暂停",
+                account=self.account,
+                platform=self.pid,
+                failures=self.read_failures,
+                until=self.reads_paused_until,
+            )
+
     async def call(self, action, *, priority=0, before_send=None, **params):
+        remote = action not in LOCAL_READS and action not in WRITES
         async with self.preparation():
             try:
                 self.stamp()
                 quota_key = self.account or (self.token[0][0] if self.token else self.pid)
                 if action in LOCAL_READS:
                     await self.store.call("record_local_read", quota_key, self.clock())
-                elif action not in WRITES:
+                elif remote:
+                    if self.clock() < self.reads_paused_until:
+                        raise Later(
+                            "QQ资料读取连续失败，暂停读取等待恢复。",
+                            self.reads_paused_until,
+                            code="read_backoff",
+                        )
                     await self.store.call(
                         "reserve_read", quota_key, self.clock(), self.pace().reads_per_hour, priority
                     )
@@ -126,6 +154,8 @@ class Adapter:
                             self.recovery_until,
                             self.clock() + random.uniform(*self.pace().interval("recovery")),
                         )
+                        if remote:
+                            self.read_failed()
                         raise GuardError(
                             f"{action}未正常完成，请检查NapCat连接和权限；不会盲目重发。"
                         ) from exc
@@ -133,7 +163,14 @@ class Adapter:
                         if result.get("status") != "ok" or result.get("retcode", 0) != 0:
                             raise ApiFailure(action, result)
                         result = result.get("data")
+                    if remote:
+                        self.read_failures = 0
                     return result
+            except ApiFailure as exc:
+                # A missing member or reminder is a definite answer, not a sign that QQ stopped responding.
+                if remote and exc.timed_out:
+                    self.read_failed()
+                raise
             finally:
                 if self.recovery_until:
                     self.recovery_until = await self.store.call(

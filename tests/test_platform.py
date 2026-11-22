@@ -3,9 +3,10 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from aiocqhttp.exceptions import ActionFailed
 from conftest import A, G, U
 
-from qq_card_guard.config import GuardError, Later
+from qq_card_guard.config import ApiFailure, GuardError, Later
 from qq_card_guard.platform import Adapter, Router
 from qq_card_guard.rules import message_fingerprint
 
@@ -186,3 +187,100 @@ async def test_bad_sender_data_is_a_controlled_recall_failure(env):
     bot.result = {"sender": None}
     with pytest.raises(GuardError, match="发送者资料"):
         await api.locate_message({"message_id": "123"})
+
+
+# What NapCat answered for every member read once the account had been kicked.
+FAILED_READ = {
+    "status": "failed",
+    "retcode": 1200,
+    "message": "Timeout: NTEvent serviceAndMethod:NodeIKernelProfileService/fetchUserDetailInfo",
+}
+
+
+async def test_repeated_read_timeouts_pause_reads_until_one_probe_succeeds(env):
+    bot = Bot()
+    api = adapter(env, bot)
+    bot.result = FAILED_READ
+    for uid in (U, "200002", "200003"):
+        with pytest.raises(ApiFailure):
+            await api.call("get_group_member_info", group_id=G, user_id=uid)
+    paused = api.reads_paused_until
+    assert paused == env.clock() + 300
+    assert env.journal.records[-1]["kind"] == "QQ读取暂停"
+
+    # Other members wait behind the shared pause without asking QQ or using the read budget.
+    def used():
+        return env.store.call("read_status", A, env.clock(), 600)
+
+    calls, reads = len(bot.calls), (await used())["used"]
+    assert reads == 3
+    with pytest.raises(Later) as caught:
+        await api.call("get_group_member_info", group_id=G, user_id="200004")
+    assert caught.value.code == "read_backoff" and caught.value.until == paused
+    assert len(bot.calls) == calls
+    assert (await used())["used"] == reads
+    # NapCat answers status locally, so the offline check keeps working.
+    bot.result = {"online": False}
+    assert not await api.online()
+
+    # One probe after each pause; while it fails the pause grows to twenty minutes and stays there.
+    bot.result = FAILED_READ
+    for pause in (600, 1200, 1200):
+        env.clock.now = api.reads_paused_until
+        with pytest.raises(ApiFailure):
+            await api.call("get_group_member_info", group_id=G, user_id=U)
+        assert api.reads_paused_until == env.clock() + pause
+
+    env.clock.now = api.reads_paused_until
+    bot.result = {"user_id": U}
+    assert await api.call("get_group_member_info", group_id=G, user_id=U) == {"user_id": U}
+    assert api.read_failures == 0
+    bot.result = FAILED_READ
+    with pytest.raises(ApiFailure):
+        await api.call("get_group_member_info", group_id=G, user_id=U)
+    assert api.reads_paused_until < env.clock()
+
+
+async def test_transport_failures_also_pause_reads(env):
+    bot = Bot()
+    api = adapter(env, bot)
+    bot.failure = RuntimeError("websocket closed")
+    for _ in range(3):
+        with pytest.raises(GuardError, match="未正常完成"):
+            await api.call("get_group_member_info", group_id=G, user_id=U)
+    assert api.reads_paused_until > env.clock()
+
+
+@pytest.mark.parametrize(
+    "action, params, message",
+    [
+        ("get_msg", dict(message_id="123"), "消息不存在"),
+        ("get_group_member_info", dict(group_id=G, user_id=U), f"群({G})成员{U}不存在"),
+        ("get_group_member_info", dict(group_id=G, user_id=U), f"Uin2Uid Error: 用户ID {U} 不存在"),
+    ],
+)
+async def test_definite_answers_do_not_pause_reads(env, action, params, message):
+    bot = Bot()
+    api = adapter(env, bot)
+    bot.failure = ActionFailed(dict(status="failed", retcode=1200, message=message, wording=message))
+    for _ in range(3):
+        with pytest.raises(ApiFailure):
+            await api.call(action, **params)
+    assert api.read_failures == 0 and api.reads_paused_until == 0
+
+
+async def test_definite_answers_between_timeouts_do_not_reset_the_count(env):
+    bot = Bot()
+    api = adapter(env, bot)
+    missing = f"群({G})成员{U}不存在"
+    timeout = ActionFailed(FAILED_READ)
+    gone = ActionFailed(dict(FAILED_READ, message=missing, wording=missing))
+    for failure in (timeout, gone, timeout, gone):
+        bot.failure = failure
+        with pytest.raises(ApiFailure):
+            await api.call("get_group_member_info", group_id=G, user_id=U)
+    assert api.read_failures == 2 and api.reads_paused_until == 0
+    bot.failure = timeout
+    with pytest.raises(ApiFailure):
+        await api.call("get_group_member_info", group_id=G, user_id=U)
+    assert api.reads_paused_until == env.clock() + 300
