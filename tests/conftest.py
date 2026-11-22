@@ -64,6 +64,7 @@ class FakeAdapter:
         self.read_hook = None
         self.fail = ""
         self.notices = True
+        self.message_cards = True
         self.service = None
 
     def stamp(self):
@@ -176,7 +177,7 @@ async def env(tmp_path):
                 self_id=A,
                 time=int(clock()) - age,
                 message_id=event_id,
-                sender={"card": adapter.people[uid].card},
+                sender={"card": adapter.people[uid].card} if adapter.message_cards else {},
                 message="SHOULD_NOT_PERSIST",
             ),
             adapter.pid,

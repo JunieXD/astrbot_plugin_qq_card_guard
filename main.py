@@ -18,7 +18,7 @@ from .qq_card_guard.service import Service
 from .qq_card_guard.store import Store
 
 
-@register("astrbot_plugin_qq_card_guard", "JunieXD", "按群名片规则提醒，支持阶梯禁言和改名后恢复", "0.2.8")
+@register("astrbot_plugin_qq_card_guard", "JunieXD", "按群名片规则提醒，支持阶梯禁言和改名后恢复", "0.2.9")
 class QQCardGuard(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context=context, config=config)
@@ -75,7 +75,7 @@ class QQCardGuard(Star):
                 ],
             )
             logger.info(
-                "QQ 群名片规范 v0.2.8 已加载；发言检查：%s；有效群：%s；查询上限：%s/小时；"
+                "QQ 群名片规范 v0.2.9 已加载；发言检查：%s；有效群：%s；查询上限：%s/小时；"
                 "写操作间隔：%s～%s秒；读取间隔：%s～%s秒。",
                 "开启" if settings.enabled else "关闭",
                 len(settings.groups),

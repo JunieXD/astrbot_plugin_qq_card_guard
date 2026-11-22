@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 
 from .config import CommandPermissionError, GuardError, Later, Policy, Stage, fingerprint
-from .rules import judge, number
+from .rules import judge, matches, number
 from .scheduling import action_schedule, cache_check, settlement_order
 from .store import key
 
@@ -322,6 +322,10 @@ class Service:
                 await self.skip_evaluation(subject, "由已有事项继续跟进，合并重复发言检查", "merged")
                 return True
             return False
+        # A reload can close the unsent next round and leave an earlier one archived with its
+        # reminder; only a real verification hands it to settle_member to be recalled.
+        if any(c["phase"] == "archived" for c in cases):
+            return False
         cached, reason = cache_check(subject, policy, connection, self.clock())
         if cached:
             await self.skip_evaluation(
@@ -340,6 +344,18 @@ class Service:
             )
             if cleared:
                 self.journal.record("免查缓存失效", account=a, group=g, user=u, reason=reason)
+        # QQ attaches the sender's current card to each message. One that already fits the rule can
+        # only be judged compliant or exempt, so reading the member from QQ would lead to no action.
+        card = subject["card_hint"]
+        if isinstance(card, str) and subject["card_at"] >= subject["speech_at"]:
+            try:
+                fits = matches(policy, card)
+            except GuardError:
+                # judge checks exemptions first and reports a slow rule only for members it applies to.
+                fits = False
+            if fits:
+                await self.skip_evaluation(subject, "发言名片符合规则", "message_card")
+                return True
         return False
 
     async def authorize(self, policy, actor, pid, account):

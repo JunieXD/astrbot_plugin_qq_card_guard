@@ -16,6 +16,12 @@ def compliant(env):
     env.adapter.people[U] = replace(env.adapter.people[U], card="大三-某某大学")
 
 
+def cached_compliant(env):
+    # A fitting card on the message itself skips the read; without one the cache decides.
+    compliant(env)
+    env.adapter.message_cards = False
+
+
 async def queue(env, message_id=999):
     await env.service.observe(
         dict(
@@ -26,7 +32,7 @@ async def queue(env, message_id=999):
             user_id=U,
             time=int(env.clock()),
             message_id=message_id,
-            sender={"card": env.adapter.people[U].card},
+            sender={"card": env.adapter.people[U].card} if env.adapter.message_cards else {},
         ),
         "platform",
     )
@@ -38,7 +44,7 @@ async def test_cache_is_fixed_from_real_verification_not_extended_by_speech(env,
     env.box.settings = replace(
         env.box.settings, groups=(replace(env.policy, compliant_cache_minutes=minutes),)
     )
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     start = env.clock()
     for elapsed in (10, minutes * 30, minutes * 60 - 1):
@@ -53,7 +59,7 @@ async def test_cache_is_fixed_from_real_verification_not_extended_by_speech(env,
 
 
 async def test_disabled_cache_queries_each_new_speech(env):
-    compliant(env)
+    cached_compliant(env)
     env.box.settings = replace(env.box.settings, groups=(replace(env.policy, compliant_cache_minutes=0),))
     await env.speak()
     await env.speak()
@@ -65,16 +71,17 @@ async def test_changed_message_card_invalidates_cache_and_creates_case(env, minu
     env.box.settings = replace(
         env.box.settings, groups=(replace(env.policy, compliant_cache_minutes=minutes),)
     )
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     env.clock.now += minutes * 30
     env.adapter.people[U] = replace(env.adapter.people[U], card="改回不合格")
+    env.adapter.message_cards = True
     assert (await env.speak())["phase"] == "notify"
     assert len(env.adapter.reads) == 2
 
 
 async def test_changed_notice_does_not_trust_stale_api_or_old_cache(env):
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     await env.notice("group_card", card_new="改回不合格")
     with pytest.raises(Later, match="缓存不一致"):
@@ -88,7 +95,7 @@ async def test_cache_invalidates_on_identity_rule_or_membership_change(env, chan
     env.box.settings = replace(
         env.box.settings, groups=(replace(env.policy, compliant_cache_minutes=minutes),)
     )
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     env.clock.now += minutes * 30
     if change == "policy":
@@ -124,7 +131,7 @@ async def test_manual_exemption_removal_invalidates_cached_exempt(env):
 
 
 async def test_cached_skip_runs_before_identity_lookup_even_when_budget_full(env):
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     subject = await queue(env)
     env.router.known_stamp = lambda *_: env.adapter.stamp()
@@ -139,7 +146,7 @@ async def test_cached_skip_runs_before_identity_lookup_even_when_budget_full(env
 
 
 async def test_expired_cache_logs_once_across_preflight_retry_and_reverification(env):
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     env.clock.now += 3601
     subject = await queue(env)
@@ -170,7 +177,7 @@ async def test_expired_cache_logs_once_across_preflight_retry_and_reverification
 
 
 async def test_unresolved_connection_does_not_retire_cache_before_identity_resolution(env):
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     subject = await queue(env)
     assert not await env.service.preflight(subject, env.policy, None)
@@ -180,7 +187,7 @@ async def test_unresolved_connection_does_not_retire_cache_before_identity_resol
 
 
 async def test_stale_preflight_cannot_remove_newer_cache(env):
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     env.clock.now += 3601
     stale = await queue(env)
@@ -192,7 +199,7 @@ async def test_stale_preflight_cannot_remove_newer_cache(env):
 
 
 async def test_card_notice_invalidation_not_logged_again_by_preflight(env):
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     env.adapter.people[U] = replace(env.adapter.people[U], card="bad")
     await env.notice("group_card", card_new="bad")
@@ -380,7 +387,7 @@ async def test_pending_limit_counts_distinct_members(env):
 
 
 async def test_cache_survives_storage_but_not_new_connection_session(env):
-    compliant(env)
+    cached_compliant(env)
     await env.speak()
     await env.store.close()
     store = Store(env.path / "state.sqlite3")
