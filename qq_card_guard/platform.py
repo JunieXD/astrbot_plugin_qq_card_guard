@@ -27,9 +27,11 @@ READ_PAUSES = (300, 600, 1200)
 
 
 class Adapter:
-    def __init__(self, pid, bot, store, pace, journal, *, clock=time.time, sleep=asyncio.sleep):
+    def __init__(self, pid, bot, store, pace, journal, *, clock=time.time, sleep=asyncio.sleep,
+                 read_guard=lambda: None):
         self.pid, self.bot, self.store, self.pace, self.journal = pid, bot, store, pace, journal
         self.clock, self.sleep = clock, sleep
+        self.read_guard = read_guard
         self.account = ""
         self.lock = asyncio.Lock()
         self.lock_owner = None
@@ -127,6 +129,12 @@ class Adapter:
                         before_send()
                     return await self.bot.call_action(action=action, **params)
 
+                async def read():
+                    guard = self.read_guard()
+                    if callable(getattr(guard, "read", None)):
+                        return await guard.read(self.bot, action, params, invoke)
+                    return await invoke()
+
                 with (
                     api_timing("api:" + action),
                     self.journal.span(
@@ -142,7 +150,7 @@ class Adapter:
                     ),
                 ):
                     try:
-                        result = await asyncio.wait_for(asyncio.create_task(invoke()), timeout=25)
+                        result = await asyncio.wait_for(asyncio.create_task(read()), timeout=25)
                     except GuardError:
                         raise
                     except ActionFailed as exc:
@@ -302,7 +310,8 @@ class Router:
                 adapter = self.adapters.get(pid)
                 if adapter is None or adapter.bot is not platform.bot:
                     adapter = self.adapters[pid] = Adapter(
-                        pid, platform.bot, self.store, self.pace, self.journal
+                        pid, platform.bot, self.store, self.pace, self.journal,
+                        read_guard=self.shared_guard,
                     )
                 available.append(adapter)
             accounts = [account for adapter in available for account, _ in (adapter.client_token() or ())]
