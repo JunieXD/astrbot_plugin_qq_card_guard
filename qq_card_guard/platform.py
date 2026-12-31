@@ -27,8 +27,9 @@ READ_PAUSES = (300, 600, 1200)
 
 
 class Adapter:
-    def __init__(self, pid, bot, store, pace, journal, *, clock=time.time, sleep=asyncio.sleep,
-                 read_guard=lambda: None):
+    def __init__(
+        self, pid, bot, store, pace, journal, *, clock=time.time, sleep=asyncio.sleep, read_guard=lambda: None
+    ):
         self.pid, self.bot, self.store, self.pace, self.journal = pid, bot, store, pace, journal
         self.clock, self.sleep = clock, sleep
         self.read_guard = read_guard
@@ -310,7 +311,11 @@ class Router:
                 adapter = self.adapters.get(pid)
                 if adapter is None or adapter.bot is not platform.bot:
                     adapter = self.adapters[pid] = Adapter(
-                        pid, platform.bot, self.store, self.pace, self.journal,
+                        pid,
+                        platform.bot,
+                        self.store,
+                        self.pace,
+                        self.journal,
                         read_guard=self.shared_guard,
                     )
                 available.append(adapter)
